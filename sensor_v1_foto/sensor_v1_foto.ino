@@ -18,29 +18,40 @@ const int tensaoResidencia = 120;
 const float coeficienteA = 9.295629481419246f;
 const float coeficienteB = -0.178376044032725f;
 
+#define BIAS_156 25
 #define RELE1 26
 #define BUZZER 27
 
-const float potenciaLigar = 1000.0;
-const float potenciaSobrecarga = 1200.0;
-const unsigned long tempoConfirmacaoSobrecarga = 2000UL;
-const unsigned long tempoConfirmacaoPico = 1000UL;
-const unsigned long tempoConfirmacaoLigamento = 5000UL;
+const float limitePotencia = 500.0f;
+const float limiteDesligamentoImediato = 800.0f;
+const unsigned long tempoConfirmacaoSobrecarga = 6000UL;
 const unsigned long tempoMinimoDesligado = 30000UL;
-const unsigned long tempoEsperaInicial = 60000UL;
+const unsigned long janelaTresDesligamentos = 180000UL;
+const unsigned long tempoBloqueioDezMinutos = 600000UL;
+const unsigned long tempoEsperaInicial = 3000UL;
 const unsigned long duracaoBip = 500UL;
+const int quantidadeHistorico = 5;
+const int quantidadeDesligamentosJanela = 3;
 
 bool releLigado = false;
 bool releFoiDesligado = false;
 bool esperaInicialConcluida = false;
 bool buzzerLigado = false;
-unsigned long inicioSobrecarga = 0;
-unsigned long inicioPico = 0;
-unsigned long inicioCondicaoLigar = 0;
 unsigned long momentoDesligamentoRele = 0;
+unsigned long momentoInicioBloqueio = 0;
 unsigned long inicioBip = 0;
+unsigned long inicioSobrecarga = 0;
+unsigned long inicioPotenciaBaixa = 0;
+unsigned long momentosDesligamentos[quantidadeDesligamentosJanela] = {0};
+float ultimasCorrentes[quantidadeHistorico] = {0.0f};
+int quantidadeCorrentesSalvas = 0;
+int quantidadeDesligamentosRecentes = 0;
+bool bloqueioDezMinutosAtivo = false;
 
 void setup() {
+  // Produz 1,65 Volts
+  dacWrite(BIAS_156, 128);
+  
   pinMode(RELE1, OUTPUT);
   pinMode(BUZZER, OUTPUT);
   // Mantem o rele desligado durante a inicializacao.
@@ -77,9 +88,9 @@ void loop() {
   }
 
   float potencia = corrente * tensaoResidencia;
-  displayLED(vrms, corrente, potencia);
 
-  controlarRele(potencia);
+  controlarRele(potencia, corrente);
+  displayLED(vrms, corrente, potencia);
   verificarBuzzer(potencia);
   Serial.println("Enviando dados pela serial...");
 
@@ -111,15 +122,18 @@ float medirTensaoRms() {
   return sqrt(somaDesviosQuadrados / numeroAmostras) / 1000.0;
 }
 
-void controlarRele(float potencia) {
+void controlarRele(float potencia, float corrente) {
   unsigned long agora = millis();
 
   if (releLigado) {
     bool deveDesligar = false;
-    inicioCondicaoLigar = 0;
 
-    // Sobrecarga: desliga apos 2 segundos continuos a partir de 1000 W.
-    if (potencia >= potenciaLigar) {
+    // Acima de 800 W, desliga imediatamente.
+    if (potencia > limiteDesligamentoImediato) {
+      deveDesligar = true;
+    }
+    // Entre 500 W e 800 W, exige 6 segundos contínuos.
+    else if (potencia > limitePotencia) {
       if (inicioSobrecarga == 0) {
         inicioSobrecarga = agora;
       }
@@ -131,18 +145,8 @@ void controlarRele(float potencia) {
       inicioSobrecarga = 0;
     }
 
-    // Pico: desliga apos 1 segundo continuo acima de 1200 W.
-    if (potencia > potenciaSobrecarga) {
-      if (inicioPico == 0) {
-        inicioPico = agora;
-      }
-      else if (agora - inicioPico >= tempoConfirmacaoPico) {
-        deveDesligar = true;
-      }
-    }
-    else {
-      inicioPico = 0;
-    }
+    // Enquanto o rele esta ligado, nao e necessario confirmar potencia baixa.
+    inicioPotenciaBaixa = 0;
 
     if (deveDesligar) {
       releLigado = false;
@@ -151,7 +155,7 @@ void controlarRele(float potencia) {
       momentoDesligamentoRele = agora;
       releFoiDesligado = true;
       inicioSobrecarga = 0;
-      inicioPico = 0;
+      registrarDesligamento(corrente, agora);
 
       iniciarBip();
       Serial.println("Relé desativado por sobrecarga.");
@@ -160,46 +164,85 @@ void controlarRele(float potencia) {
     return;
   }
 
-  inicioSobrecarga = 0;
-  inicioPico = 0;
-
-  // Mantém o relé desligado durante os primeiros 60 segundos após a inicialização.
+  // Mantém o relé desligado durante os primeiros 3 segundos após a inicialização.
   if (!esperaInicialConcluida) {
     if (agora < tempoEsperaInicial) {
-      inicioCondicaoLigar = 0;
       return;
     }
 
     esperaInicialConcluida = true;
   }
 
+  // Apos 3 desligamentos em menos de 180 segundos, mantem o rele
+  // desativado por 10 minutos.
+  if (bloqueioDezMinutosAtivo) {
+    if (agora - momentoInicioBloqueio < tempoBloqueioDezMinutos) {
+      return;
+    }
+
+    bloqueioDezMinutosAtivo = false;
+    quantidadeDesligamentosRecentes = 0;
+  }
+
   // Apos um desligamento, mantem o rele desativado por pelo menos 30 segundos.
   if (releFoiDesligado &&
       agora - momentoDesligamentoRele < tempoMinimoDesligado) {
-    inicioCondicaoLigar = 0;
     return;
   }
 
-  // Religa somente se a potencia permanecer abaixo de 1000 W por 5 segundos.
-  if (potencia >= potenciaLigar) {
-    inicioCondicaoLigar = 0;
+  // Abaixo de 500 W, a potencia precisa permanecer nessa condicao por 6 segundos
+  // antes de religar o rele.
+  if (potencia >= limitePotencia) {
+    inicioPotenciaBaixa = 0;
     return;
   }
 
-  if (inicioCondicaoLigar == 0) {
-    inicioCondicaoLigar = agora;
+  if (inicioPotenciaBaixa == 0) {
+    inicioPotenciaBaixa = agora;
     return;
   }
 
-  if (agora - inicioCondicaoLigar < tempoConfirmacaoLigamento) {
+  if (agora - inicioPotenciaBaixa < tempoConfirmacaoSobrecarga) {
     return;
   }
+
+  inicioPotenciaBaixa = 0;
 
   releLigado = true;
   digitalWrite(RELE1, LOW);
-  inicioCondicaoLigar = 0;
 
   Serial.println("Relé acionado.");
+}
+
+void registrarDesligamento(float corrente, unsigned long agora) {
+  while (quantidadeDesligamentosRecentes > 0 &&
+         agora - momentosDesligamentos[0] >= janelaTresDesligamentos) {
+    for (int i = 1; i < quantidadeDesligamentosRecentes; i++) {
+      momentosDesligamentos[i - 1] = momentosDesligamentos[i];
+    }
+    quantidadeDesligamentosRecentes--;
+  }
+
+  if (quantidadeDesligamentosRecentes < quantidadeDesligamentosJanela) {
+    momentosDesligamentos[quantidadeDesligamentosRecentes] = agora;
+    quantidadeDesligamentosRecentes++;
+  }
+
+  if (quantidadeDesligamentosRecentes >= quantidadeDesligamentosJanela) {
+    bloqueioDezMinutosAtivo = true;
+    momentoInicioBloqueio = agora;
+    Serial.println("3 desligamentos em menos de 180 segundos. Relé bloqueado por 10 minutos.");
+  }
+
+  for (int i = quantidadeHistorico - 1; i > 0; i--) {
+    ultimasCorrentes[i] = ultimasCorrentes[i - 1];
+  }
+
+  if (quantidadeCorrentesSalvas < quantidadeHistorico) {
+    quantidadeCorrentesSalvas++;
+  }
+
+  ultimasCorrentes[0] = corrente;
 }
 
 void verificarBuzzer(float potencia) {
@@ -237,25 +280,36 @@ void displayLED(float vrms, float corrente, float potencia) {
 
   display.setTextSize(1);
   display.setCursor(0, 0);
-  display.print("Vrms ");
+  display.print("Vrms:");
   display.print(vrms, 2);
   display.print("V");
 
-  display.setTextSize(1);
-  display.setCursor(0, 25);
-  display.print("Corrente A");
-
-  display.setTextSize(2);
-  display.setCursor(0, 35);
+  display.setCursor(0, 12);
+  display.print("Atual:");
   display.print(corrente, 2);
+  display.print("A");
 
-  display.setTextSize(1);
-  display.setCursor(0, 60);
-  display.print("Potencia W");
-
-  display.setTextSize(2);
-  display.setCursor(0, 70);
+  display.setCursor(0, 24);
+  display.print("Pot:");
   display.print(potencia, 0);
+  display.print("W");
+
+  display.setCursor(0, 38);
+  display.print("Ultimas A:");
+
+  for (int i = 0; i < quantidadeHistorico; i++) {
+    display.setCursor(0, 48 + (i * 10));
+    display.print(i + 1);
+    display.print(": ");
+
+    if (i < quantidadeCorrentesSalvas) {
+      display.print(ultimasCorrentes[i], 2);
+      display.print("A");
+    }
+    else {
+      display.print("--");
+    }
+  }
 
   display.display();
 }

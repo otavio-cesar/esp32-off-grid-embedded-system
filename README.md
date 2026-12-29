@@ -30,25 +30,27 @@ Potência (W) = Corrente (A) * 120 V
 O relé é controlado pelo GPIO 26 e opera com lógica ativa em nível baixo. O
 buzzer ativo está ligado ao GPIO 27.
 
-A proteção funciona da seguinte forma:
+A proteção funciona com duas faixas de potência:
 
-- se a potência permanecer a partir de 1000 W por 2 segundos, o relé é desligado;
-- se a potência permanecer acima de 1200 W por 1 segundo, o relé é desligado;
-- se a potência permanecer abaixo de 1000 W por 5 segundos, o relé é ligado;
-- após um desligamento, o relé permanece desativado por pelo menos 30 segundos;
-- o buzzer é acionado quando a condição de desligamento é confirmada.
+- entre 500 W e 800 W, o relé é desligado se a condição permanecer por 2 segundos;
+- acima de 800 W, o relé é desligado imediatamente;
+- após um desligamento, o relé permanece desativado por 30 segundos;
+- depois dos 30 segundos, o relé religa se a potência estiver abaixo de 500 W;
+- o buzzer é acionado quando o relé é desligado por sobrecarga;
+- a corrente medida no momento de cada desligamento é salva, mantendo os últimos 5 valores.
 
-Ao inicializar, o programa mantém o relé desligado durante os primeiros 60
-segundos. Depois desse período, o primeiro religamento só ocorre se a potência
-permanecer abaixo de 1000 W durante 5 segundos.
+Ao inicializar, o programa mantém o relé desligado durante os primeiros 3
+segundos. Depois desse período, o relé pode ser ligado se a potência estiver
+abaixo de 500 W.
 
 ## Display
 
-O display OLED SSD1306 de 128 x 64 pixels mostra apenas:
+O display OLED SSD1306 de 128 x 64 pixels mostra:
 
 - tensão RMS;
 - corrente estimada;
 - potência estimada.
+- os últimos 5 valores de corrente que causaram desligamentos, do mais recente para o mais antigo.
 
 ## Ligações principais
 
